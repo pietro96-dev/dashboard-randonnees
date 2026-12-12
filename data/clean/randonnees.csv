@@ -1,0 +1,8 @@
+id,fichier,source,heure_depart,distance_km,denivele_pos_m,denivele_neg_m,alt_min_m,alt_max_m,duree_totale_h,duree_mouvement_h,points_total,points_aberrants,points_domicile_retires
+2026-08-02,23-juil.-2026-Moléson-Teysachaux,iphone,08:58,20.53,1355,1351,1120,2004,7.62,5.88,7539,203,0
+2026-08-07,07-août-2026-Dent de Hautaudon+Rochers de Naye,iphone,09:39,23.45,1460,1460,992,2046,9.57,7.26,8775,229,0
+2026-08-14,14-août-2026-Le Grammont+Les Cornettes de Bise,iphone,09:19,31.0,2035,2041,1069,2283,10.46,8.81,11542,307,0
+2026-08-18,18-août-2026-Mauvoisin,iphone,09:08,37.16,2046,2070,1839,2824,10.08,8.47,12618,246,0
+2026-08-23,23-août-2026-Pointe de Terrasse,iphone,07:43,24.38,1295,1310,1925,2721,8.75,7.11,9208,49,0
+2026-08-30,30-août-2026 - Vallée de Sanetsch,iphone,07:59,19.33,1031,1093,1944,2462,7.52,5.81,7300,76,0
+2026-09-12,2026-09-12-2026-09-12 - Javerne+col des Perriers Blancs+Col des pauvres,garmin,08:23,22.62,1869,1869,1109,2547,10.26,8.0,9007,1,0

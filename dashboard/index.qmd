@@ -1,0 +1,383 @@
+---
+title: "Mes randonnées 2026"
+lang: fr
+format:
+  dashboard:
+    theme: cosmo
+    nav-buttons: [github]
+---
+
+```{python}
+#| output: false
+import re
+from pathlib import Path
+
+import duckdb
+import numpy as np
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+
+COULEURS = {"seul": "#2a9d8f", "accompagne": "#e76f51"}
+LIBELLES = {"seul": "Seul", "accompagne": "Accompagné"}
+CMAP = {LIBELLES[k]: v for k, v in COULEURS.items()}
+
+# légende dessinée à la main (annotation) : pas de légende Plotly, donc rien à tronquer
+LEGENDE = ("<span style='color:#2a9d8f'>●</span> Seul&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;"
+           "<span style='color:#e76f51'>●</span> Accompagné")
+
+
+def avec_legende(fig):
+    return fig.update_layout(
+        showlegend=False,
+        annotations=[dict(text=LEGENDE, x=0, y=1.0, xref="paper", yref="paper", xanchor="left",
+                          yanchor="bottom", showarrow=False, xshift=14,
+                          font=dict(size=11, color="#222"))])
+BASE = dict(template="plotly_white", separators=".'", margin=dict(l=10, r=10, t=50, b=10))
+
+CLASSES = ["Descente raide", "Descente", "Plat", "Montée", "Montée raide"]
+BORNES = [-np.inf, -20, -5, 5, 20, np.inf]
+ETIQUETTES = ["Descente raide<br>(< -20 %)", "Descente<br>(-20 à -5 %)", "Plat<br>(-5 à +5 %)",
+              "Montée<br>(+5 à +20 %)", "Montée raide<br>(> +20 %)"]
+COULEURS_TERRAIN = ["#457b9d", "#a8dadc", "#8ab17d", "#f4a261", "#e76f51"]
+KM_MIN_CLASSE = 0.1   # une classe parcourue sur moins de 100 m n'est pas affichée
+
+# (titre, colonne, largeur relative) : colonnes communes à tous les tableaux de détail
+COLONNES = [("Randonnée", "nom", 3), ("Date", "date_txt", 1.2), ("Appareil", "appareil", 1),
+            ("km", "km_txt", 0.7), ("D+ (m)", "dplus_txt", 0.8), ("D− (m)", "dmoins_txt", 0.8),
+            ("Altitude (m)", "alt_txt", 1.3), ("Durée totale (h)", "duree_txt", 1.1),
+            ("En marche (h)", "marche_txt", 1.1), ("km/h", "vitesse_txt", 0.7),
+            ("Temp.", "temp_txt", 0.8), ("Avec", "compagnie_txt", 1.1)]
+
+
+def trouver_db():
+    for dossier in [Path.cwd(), *Path.cwd().parents]:
+        f = dossier / "data" / "randos.duckdb"
+        if f.exists():
+            return f
+    raise FileNotFoundError("Base introuvable : lance d'abord python3 src/build_db.py")
+
+
+def nom_lisible(fichier):
+    txt = fichier
+    while True:
+        nouveau = re.sub(r"^.*?2026-\d{2}-\d{2}\s*-\s*|^.*?2026\s*-\s*", "", txt, count=1)
+        if nouveau == txt:
+            break
+        txt = nouveau
+    return txt.replace("+", " + ").replace("  ", " ").strip()
+
+
+def haversine(lat1, lon1, lat2, lon2):
+    p = np.pi / 180
+    a = (np.sin((lat2 - lat1) * p / 2) ** 2
+         + np.cos(lat1 * p) * np.cos(lat2 * p) * np.sin((lon2 - lon1) * p / 2) ** 2)
+    return 2 * 6371000 * np.arcsin(np.sqrt(a))
+
+
+def nombre(x):
+    return f"{x:,.0f}".replace(",", "'")
+
+
+def heures_minutes(x):
+    """8.75 -> '8h45' (arrondi à la minute)."""
+    if pd.isna(x):
+        return ""
+    h, mn = divmod(int(round(x * 60)), 60)
+    return f"{h}h{mn:02d}"
+
+
+def vitesse_terrain(d):
+    """Vitesse moyenne par classe de pente (une ligne par classe, NaN si trop peu de données)."""
+    r = d.groupby("terrain", observed=False).agg(dist=("d", "sum"), temps=("dt", "sum"))
+    r = r.reindex(CLASSES)
+    r["km"] = r["dist"] / 1000
+    r["kmh"] = np.where(r["km"] >= KM_MIN_CLASSE, r["dist"] / r["temps"] * 3.6, np.nan)
+    return r
+
+
+def barres_terrain(r):
+    """Barres + étiquettes. Les étiquettes sont une trace de texte à part : Plotly ne les masque
+    jamais, quelle que soit la largeur de la fenêtre. 'n/d' = classe sans assez de données."""
+    texte = ["n/d" if pd.isna(v) else f"{v:.1f} km/h" for v in r["kmh"]]
+    detail = [["pas assez de données" if pd.isna(v) else f"{v:.2f} km/h", km]
+               for v, km in zip(r["kmh"], r["km"])]
+    barres = go.Bar(x=ETIQUETTES, y=r["kmh"].fillna(0), marker_color=COULEURS_TERRAIN,
+                    customdata=detail, showlegend=False,
+                    hovertemplate="%{x}<br>%{customdata[0]}<br>sur %{customdata[1]:.1f} km<extra></extra>")
+    etiquettes = go.Scatter(x=ETIQUETTES, y=r["kmh"].fillna(0), mode="text", text=texte,
+                            textposition="top center", textfont=dict(size=14, color="#222"),
+                            cliponaxis=False, hoverinfo="skip", showlegend=False)
+    return [barres, etiquettes]
+
+
+def table_detail(df, sans=(), taille=12, hauteur=28):
+    """Tableau de détail ; `sans` liste les colonnes à ne pas afficher."""
+    cols = [c for c in COLONNES if c[1] not in sans]
+    return go.Table(
+        columnwidth=[c[2] for c in cols],
+        header=dict(values=[c[0] for c in cols], fill_color="#eef0ff", align="left",
+                    height=hauteur + 6, font=dict(size=taille)),
+        cells=dict(values=[df[c[1]] for c in cols], align="left", height=hauteur,
+                   font=dict(size=taille)))
+
+
+con = duckdb.connect(str(trouver_db()), read_only=True)
+s = con.sql("SELECT * FROM sorties ORDER BY id DESC").df()      # du plus récent au plus ancien
+s["id"] = pd.to_datetime(s["id"])
+s["nom"] = s["fichier"].map(nom_lisible)
+s["label"] = s["id"].dt.strftime("%d.%m.%Y") + " · " + s["nom"]
+s["compagnie_txt"] = s["compagnie"].map(LIBELLES).fillna("")
+s["date_txt"] = s["id"].dt.strftime("%d.%m.%Y")
+s["appareil"] = s["source"].map({"iphone": "iPhone", "garmin": "Garmin"})
+s["km_txt"] = s["distance_km"].map(lambda x: f"{x:.1f}")
+s["dplus_txt"] = s["denivele_pos_m"].map(nombre)
+s["dmoins_txt"] = s["denivele_neg_m"].map(nombre)
+s["alt_txt"] = s["alt_min_m"].map(nombre) + " – " + s["alt_max_m"].map(nombre)
+s["duree_txt"] = s["duree_totale_h"].map(lambda x: f"{x:.1f}")
+s["marche_txt"] = s["duree_mouvement_h"].map(lambda x: f"{x:.1f}")
+s["marche_hm"] = s["duree_mouvement_h"].map(heures_minutes)
+s["vitesse_txt"] = s["vitesse_moy_kmh"].map(lambda x: f"{x:.1f}")
+s["meteo_txt"] = s["meteo"].fillna("").str.capitalize()
+s["temp_txt"] = s["temperature_c"].map(lambda x: "" if pd.isna(x) else f"{x:.0f} °C")
+s["temp_hover"] = s["temperature_c"].map(lambda x: f"{x:g}°C")
+LABELS = list(s["label"])                                         # ordre d'affichage partout
+
+pts = con.sql("""SELECT CAST(id AS VARCHAR) AS id, epoch(t_local) AS t, lat, lon,
+                        ele_lisse, v, en_mouvement
+                 FROM points ORDER BY id, t_local""").df()
+pts = pts.merge(s.assign(id=s["id"].dt.strftime("%Y-%m-%d"))[["id", "label"]], on="id")
+g = pts.groupby("id")
+pts["dt"] = g["t"].diff()
+pts["dist"] = haversine(g["lat"].shift(), g["lon"].shift(), pts["lat"], pts["lon"])
+pts["dz"] = g["ele_lisse"].diff()
+pts["km"] = pts["dist"].where(pts["dt"] <= 60, 0).fillna(0).groupby(pts["id"]).cumsum() / 1000
+# vitesse lissée sur 7 points (km/h) : sert à colorer le profil
+somme = lambda col: pts.groupby("id")[col].transform(
+    lambda x: x.fillna(0).rolling(7, min_periods=2).sum())
+pts["vitesse_kmh"] = somme("dist") / somme("dt") * 3.6
+VMAX_COULEUR = float(np.nanpercentile(pts["vitesse_kmh"], 97))
+
+# pente et classes de terrain (points en mouvement uniquement)
+m = pts[pts["en_mouvement"] & pts["dt"].between(1, 30)].copy()
+dx = (pts["lon"] - pts.groupby("id")["lon"].shift()) * np.cos(np.radians(pts["lat"])) * 111320
+dy = (pts["lat"] - pts.groupby("id")["lat"].shift()) * 110540
+m["d"] = np.sqrt(dx ** 2 + dy ** 2).loc[m.index]
+m = m[m["d"] > 5].copy()
+m["pente"] = 100 * m["dz"] / m["d"]
+m["terrain"] = pd.cut(m["pente"], BORNES, labels=CLASSES)
+```
+
+# Vue d'ensemble {scrolling="true"}
+
+## Row
+
+```{python}
+#| content: valuebox
+#| title: "Randonnées"
+#| icon: signpost-split
+#| color: primary
+dict(value=str(len(s)))
+```
+
+```{python}
+#| content: valuebox
+#| title: "Kilomètres"
+#| icon: rulers
+#| color: info
+dict(value=nombre(s["distance_km"].sum()))
+```
+
+```{python}
+#| content: valuebox
+#| title: "Dénivelé positif cumulé (m)"
+#| icon: graph-up-arrow
+#| color: success
+dict(value=nombre(s["denivele_pos_m"].sum()))
+```
+
+```{python}
+#| content: valuebox
+#| title: "Heures en marche"
+#| icon: clock
+#| color: warning
+dict(value=nombre(s["duree_mouvement_h"].sum()))
+```
+
+## Row
+
+```{python}
+#| title: Dénivelé cumulé au fil de la saison
+d = s.sort_values("id").assign(cumul=lambda x: x["denivele_pos_m"].cumsum())
+fig = go.Figure(go.Scatter(
+    x=d["id"], y=d["cumul"], mode="lines+markers",
+    line=dict(color="#264653"), customdata=np.c_[d["nom"], d["denivele_pos_m"]],
+    hovertemplate="<b>%{customdata[0]}</b><br>%{x|%d.%m.%Y}<br>"
+                  "+%{customdata[1]:,d} m ce jour-là<br>Cumul : %{y:,d} m<extra></extra>"))
+fig = fig.update_layout(**BASE, height=420, xaxis_title=None, xaxis_tickformat="%d.%m",
+                        yaxis_title="Dénivelé positif cumulé", yaxis_tickformat=",d",
+                        yaxis_ticksuffix=" m")
+fig
+```
+
+```{python}
+#| title: Distance, dénivelé et durée de chaque sortie (taille des bulles = durée en marche)
+# taille des bulles : durée en marche, étalée entre 1 (la plus courte) et 25 (la plus longue)
+# pour que les écarts se voient même quand les durées sont proches
+dmin, dmax = s["duree_mouvement_h"].min(), s["duree_mouvement_h"].max()
+d = s.assign(taille_bulle=1 + 24 * (s["duree_mouvement_h"] - dmin) / max(dmax - dmin, 1e-9))
+fig = px.scatter(d, x="distance_km", y="denivele_pos_m", size="taille_bulle",
+                 custom_data=["nom", "id", "marche_hm"], size_max=55)
+fig = fig.update_traces(
+    marker=dict(color="#555555", opacity=0.6, line=dict(width=1, color="#222222")),
+    hovertemplate="<b>%{customdata[0]}</b><br>%{customdata[1]|%d.%m.%Y}<br>"
+                  "%{x} km, +%{y:,d} m<br>%{customdata[2]} en marche<extra></extra>")
+fig = fig.update_layout(
+    **BASE, height=420, showlegend=False,
+    xaxis_title="Distance (km)",
+    yaxis_title="Dénivelé positif (m)", yaxis_tickformat=",d")
+fig
+```
+
+## Row
+
+```{python}
+#| title: Vitesse selon le terrain
+r = vitesse_terrain(m)
+fig = go.Figure(data=barres_terrain(r))
+fig = fig.update_layout(**BASE, height=430, yaxis_title="Vitesse moyenne (km/h)", xaxis_title=None,
+                        yaxis_range=[0, float(np.nanmax(r["kmh"])) * 1.3])
+fig
+```
+
+## Row
+
+```{python}
+#| title: Détail de toutes les sorties
+fig = go.Figure(table_detail(s, sans=("compagnie_txt",)))
+fig = fig.update_layout(margin=dict(l=0, r=0, t=0, b=0), height=60 + 30 * len(s))
+fig
+```
+
+## Row
+
+::: {.card title="À lire avec prudence"}
+Un **groupe** est l'ensemble des sorties qui ont la même condition : par exemple les sorties
+faites sous la pluie, celles faites seul, ou celles faites par temps nuageux.
+Avec **12 sorties** au total, un groupe ne contient parfois qu'une ou deux sorties : une seule
+sortie atypique suffit alors à changer la moyenne. Ces graphiques montrent des tendances, pas
+des preuves. La météo et la température sont des saisies manuelles, donc subjectives. Les points
+GPS sont allégés, et les abords du domicile sont retirés avant publication.
+
+**Comment lire « Vitesse selon le terrain »**
+
+La **pente** compare l'altitude gagnée ou perdue à la distance parcourue à l'horizontale,
+entre deux points GPS consécutifs : 10 % veut dire 10 m de dénivelé pour 100 m à plat.
+
+- **Plat** : pente entre -5 % et +5 % (moins de 3°).
+- **Montée** : de +5 % à +20 %, soit 5 à 20 m de montée tous les 100 m (environ 3° à 11°).
+- **Montée raide** : plus de +20 % (plus de 11°), typiquement un sentier raide, un pierrier ou une sortie hors sentier.
+- **Descente** et **descente raide** : mêmes seuils, avec un signe négatif (-5 % à -20 %, puis moins de -20 %).
+
+Seuls les points en mouvement comptent : les pauses sont exclues. **n/d** signifie qu'une classe
+a été parcourue sur moins de 100 m, ce qui ne suffit pas pour calculer une vitesse fiable. Ces
+explications valent aussi pour la page « Une sortie ».
+:::
+
+# Conditions météo
+
+## Row
+
+```{python}
+#| title: Vitesse moyenne selon la météo
+ordre = ["soleil", "nuageux", "pluie"]
+fig = px.strip(s, x="meteo", y="vitesse_moy_kmh", category_orders={"meteo": ordre},
+               color="compagnie_txt", color_discrete_map=CMAP,
+               custom_data=["nom", "vitesse_txt"])
+fig = fig.update_traces(
+    marker=dict(size=13),
+    hovertemplate="<b>%{customdata[0]}</b><br>"
+                  "Vitesse moyenne = %{customdata[1]} km/h<extra></extra>")
+fig = fig.update_layout(**BASE, xaxis_title=None, yaxis_title="Vitesse moyenne (km/h)")
+fig = avec_legende(fig)
+fig
+```
+
+```{python}
+#| title: Vitesse moyenne selon la température
+fig = px.scatter(s, x="temperature_c", y="vitesse_moy_kmh", color="compagnie_txt",
+                 color_discrete_map=CMAP, custom_data=["nom", "temp_hover", "vitesse_txt"])
+fig = fig.update_traces(
+    marker=dict(size=13),
+    hovertemplate="<b>%{customdata[0]}</b><br>"
+                  "Température = %{customdata[1]}<br>"
+                  "Vitesse moyenne = %{customdata[2]} km/h<extra></extra>")
+fig = fig.update_layout(**BASE, xaxis_title="Température approximative (°C)",
+                        yaxis_title="Vitesse moyenne (km/h)")
+fig = avec_legende(fig)
+fig
+```
+
+
+
+# Une sortie {scrolling="true"}
+
+```{python}
+#| title: Détails de la sortie choisie
+par_sortie = {lab: d for lab, d in pts.groupby("label")}
+traces, bornes = [], {}
+for lab in LABELS:
+    d = par_sortie[lab]
+    terrain = vitesse_terrain(m[m["label"] == lab])
+    traces += [
+        table_detail(s[s["label"] == lab], taille=14, hauteur=38),
+        go.Scatter(x=d["km"], y=d["ele_lisse"], mode="lines", fill="tozeroy", hoverinfo="skip",
+                   line=dict(color="rgba(38,70,83,0.35)", width=1),
+                   fillcolor="rgba(38,70,83,0.10)", showlegend=False),
+        go.Scatter(x=d["km"], y=d["ele_lisse"], mode="markers", showlegend=False,
+                   customdata=d["vitesse_kmh"],
+                   marker=dict(size=5, color=d["vitesse_kmh"], colorscale="RdYlGn",
+                               cmin=0, cmax=VMAX_COULEUR,
+                               colorbar=dict(title=dict(text="km/h", side="right"),
+                                             orientation="h", x=0.33, xanchor="center",
+                                             y=-0.14, yanchor="top", len=0.55, thickness=12)),
+                   hovertemplate="%{x:.1f} km · %{y:.0f} m<br>%{customdata:.1f} km/h<extra></extra>"),
+        *barres_terrain(terrain),
+    ]
+    bornes[lab] = (
+        [float(d["ele_lisse"].min()) - 50, float(d["ele_lisse"].max()) + 50],
+        [0, (float(np.nanmax(terrain["kmh"])) if terrain["kmh"].notna().any() else 4) * 1.3])
+
+fig = make_subplots(
+    rows=2, cols=2, row_heights=[0.22, 0.78], column_widths=[0.68, 0.32],
+    specs=[[{"type": "table", "colspan": 2}, None], [{"type": "xy"}, {"type": "xy"}]],
+    vertical_spacing=0.07, horizontal_spacing=0.06,
+    subplot_titles=["", "Profil d'altitude, coloré selon la vitesse",
+                    "Vitesse selon le terrain"])
+position = [(1, 1), (2, 1), (2, 1), (2, 2), (2, 2)] * len(LABELS)
+fig = fig.add_traces(traces, rows=[p[0] for p in position], cols=[p[1] for p in position])
+n = len(LABELS)
+LARGEUR = max(len(x) for x in LABELS) + 12      # le menu s'élargit à la plus longue ligne
+boutons = [dict(label=lab + "\u00a0" * (LARGEUR - len(lab)), method="update",
+                args=[{"visible": [i == j // 5 for j in range(5 * n)]},
+                      {"yaxis.range": bornes[lab][0], "yaxis2.range": bornes[lab][1]}])
+           for i, lab in enumerate(LABELS)]
+
+for k, tr in enumerate(fig.data):
+    tr.visible = (k // 5 == 0)
+fig = fig.update_layout(
+    template="plotly_white", separators=".'", height=820, showlegend=False,
+    margin=dict(l=10, r=10, t=80, b=90),
+    xaxis_title="Distance parcourue (km, approximative)", yaxis_title="Altitude (m)",
+    yaxis_range=bornes[LABELS[0]][0], yaxis2_range=bornes[LABELS[0]][1],
+    yaxis2_title="Vitesse moyenne (km/h)",
+    updatemenus=[dict(x=0.1, y=1.0, xanchor="left", yanchor="bottom", direction="down",
+                      showactive=True, buttons=boutons, font=dict(size=15),
+                      pad=dict(l=12, r=12, t=8, b=8), bgcolor="white", bordercolor="#888")],
+    annotations=list(fig.layout.annotations) + [
+        dict(text="Randonnée :", x=0, y=1.0, xref="paper", yref="paper", xanchor="left",
+             yanchor="bottom", showarrow=False, font=dict(size=15), yshift=14)])
+fig = fig.update_xaxes(tickfont=dict(size=11), selector=dict(anchor="y2"))
+fig
+```
